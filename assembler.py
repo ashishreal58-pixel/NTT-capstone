@@ -1,120 +1,111 @@
-"""Hack assembler (Nand to Tetris) with K-feature 1:
-clear error messages with line numbers instead of crashing.
-Usage: python assembler.py Prog.asm   ->  writes Prog.hack
-"""
 import sys
 
 COMP = {
-    "0": "0101010", "1": "0111111", "-1": "0111010",
-    "D": "0001100", "A": "0110000", "!D": "0001101", "!A": "0110001",
-    "-D": "0001111", "-A": "0110011", "D+1": "0011111", "A+1": "0110111",
-    "D-1": "0001110", "A-1": "0110010", "D+A": "0000010", "D-A": "0010011",
-    "A-D": "0000111", "D&A": "0000000", "D|A": "0010101",
-    "M": "1110000", "!M": "1110001", "-M": "1110011", "M+1": "1110111",
-    "M-1": "1110010", "D+M": "1000010", "D-M": "1010011", "M-D": "1000111",
-    "D&M": "1000000", "D|M": "1010101",
+    "0": "101010", "1": "111111", "-1": "111010", "D": "001100",
+    "A": "110000", "!D": "001101", "!A": "110001", "-D": "001111",
+    "-A": "110011", "D+1": "011111", "A+1": "110111", "D-1": "001110",
+    "A-1": "110010", "D+A": "000010", "A+D": "000010",
+    "D-A": "010011", "A-D": "000111",
+    "D&A": "000000", "A&D": "000000", "D|A": "010101", "A|D": "010101",
 }
-DEST = {"": "000", "M": "001", "D": "010", "MD": "011",
-        "DM": "011", "A": "100", "AM": "101",
-        "AD": "110", "AMD": "111"}
 JUMP = {"": "000", "JGT": "001", "JEQ": "010", "JGE": "011",
         "JLT": "100", "JNE": "101", "JLE": "110", "JMP": "111"}
 
-SYMBOLS_INIT = {"SP": 0, "LCL": 1, "ARG": 2, "THIS": 3, "THAT": 4,
-                "SCREEN": 16384, "KBD": 24576}
-SYMBOLS_INIT.update({f"R{i}": i for i in range(16)})
-
-
-def valid_symbol(s):
-    if not s or s[0].isdigit():
-        return False
-    return all(c.isalnum() or c in "_.$:" for c in s)
+SYMBOLS = {"SP": 0, "LCL": 1, "ARG": 2, "THIS": 3, "THAT": 4,
+           "SCREEN": 16384, "KBD": 24576}
+for i in range(16):
+    SYMBOLS[f"R{i}"] = i
 
 
 def clean(line):
-    """Remove comments and all whitespace."""
-    return "".join(line.split("//")[0].split())
+    return line.split("//")[0].replace(" ", "").replace("\t", "").strip()
 
 
-def assemble(lines):
-    errors = []
-    symbols = dict(SYMBOLS_INIT)
-
-    # ---------- First pass: labels ----------
-    program = []          # (line_number, cleaned_text)
-    for n, raw in enumerate(lines, 1):
-        text = clean(raw)
-        if not text:
-            continue
-        if text.startswith("("):
-            if not text.endswith(")") or not valid_symbol(text[1:-1]):
-                errors.append(f"Line {n}: invalid instruction")
-                continue
-            label = text[1:-1]
-            if label in symbols:
-                errors.append(f"Line {n}: invalid instruction (label '{label}' already defined)")
-            else:
-                symbols[label] = len(program)
-            continue
-        program.append((n, text))
-
-    # ---------- Second pass: translate ----------
-    out = []
-    next_var = 16
-    for n, text in program:
-        if text.startswith("@"):
-            val = text[1:]
-            if val.isdigit():
-                num = int(val)
-                if num > 32767:
-                    errors.append(f"Line {n}: invalid instruction (number too large)")
-                    continue
-            elif valid_symbol(val):
-                if val not in symbols:
-                    symbols[val] = next_var
-                    next_var += 1
-                num = symbols[val]
-            else:
-                errors.append(f"Line {n}: invalid instruction")
-                continue
-            out.append(format(num, "016b"))
-        else:
-            dest, comp, jump = "", text, ""
-            if "=" in comp:
-                dest, comp = comp.split("=", 1)
-            if ";" in comp:
-                comp, jump = comp.split(";", 1)
-            if dest not in DEST or comp not in COMP or jump not in JUMP:
-                errors.append(f"Line {n}: invalid instruction")
-                continue
-            out.append("111" + COMP[comp] + DEST[dest] + JUMP[jump])
-    return out, errors
+def dest_bits(d):
+    if d == "":
+        return "000"
+    if any(c not in "ADM" for c in d) or len(set(d)) != len(d):
+        return None
+    return ("1" if "A" in d else "0") + ("1" if "D" in d else "0") + ("1" if "M" in d else "0")
 
 
-def main():
-    if len(sys.argv) != 2 or not sys.argv[1].endswith(".asm"):
-        print("Usage: python assembler.py Prog.asm")
-        sys.exit(1)
-    path = sys.argv[1]
+def comp_bits(c):
+    a = "0"
+    if "M" in c:
+        a = "1"
+        c = c.replace("M", "A")
+    if c not in COMP:
+        return None
+    return a + COMP[c]
+
+
+def assemble(path):
     try:
         with open(path) as f:
-            lines = f.readlines()
+            lines = f.read().splitlines()
     except OSError as e:
         print(f"Cannot open file: {e}")
-        sys.exit(1)
+        return
 
-    out, errors = assemble(lines)
+    # ---------- Pass 1: labels (K mod 3 = 2 -> warn on duplicate label) ----------
+    labels = {}
+    rom = 0
+    for n, raw in enumerate(lines, 1):
+        line = clean(raw)
+        if not line:
+            continue
+        if line.startswith("(") and line.endswith(")"):
+            name = line[1:-1]
+            if name in labels:
+                print(f"Warning: Line {n}: label ({name}) defined twice "
+                      f"(first at ROM {labels[name]}); keeping the first one")
+            else:
+                labels[name] = rom
+        else:
+            rom += 1
+    SYMBOLS.update(labels)
+
+    # ---------- Pass 2: translate ----------
+    out, errors, next_var = [], 0, 16
+    for n, raw in enumerate(lines, 1):
+        line = clean(raw)
+        if not line or line.startswith("("):
+            continue
+        if line.startswith("@"):
+            sym = line[1:]
+            if sym.isdigit():
+                val = int(sym)
+            else:
+                if sym not in SYMBOLS:
+                    SYMBOLS[sym] = next_var
+                    next_var += 1
+                val = SYMBOLS[sym]
+            out.append(format(val, "016b"))
+        else:
+            dest, rest = "", line
+            if "=" in line:
+                dest, rest = line.split("=", 1)
+            comp, jump = rest, ""
+            if ";" in rest:
+                comp, jump = rest.split(";", 1)
+            d, c = dest_bits(dest), comp_bits(comp)
+            if d is None or c is None or jump not in JUMP:
+                print(f"Line {n}: invalid instruction")
+                errors += 1
+                continue
+            out.append("111" + c + d + JUMP[jump])
+
     if errors:
-        for e in errors:
-            print(e)
-        print(f"{len(errors)} error(s) found. No .hack file written.")
-        sys.exit(1)
-
-    hack = path[:-4] + ".hack"
-    with open(hack, "w") as f:
+        print(f"{errors} error(s) found. No .hack file was written.")
+        return
+    outpath = path.rsplit(".", 1)[0] + ".hack"
+    with open(outpath, "w") as f:
         f.write("\n".join(out) + "\n")
-    print(f"Wrote {len(out)} instructions to {hack}")
+    print(f"Wrote {len(out)} instructions to {outpath}")
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) != 2:
+        print("Usage: python assembler.py File.asm")
+    else:
+        assemble(sys.argv[1])
